@@ -1,0 +1,36 @@
+# ccstore server + Postgres. Copy .env.example to .env, set a password, then:
+#   docker compose up -d --build
+#   docker compose exec server ccstore admin user add NAME
+#   docker compose exec server ccstore admin token create --user NAME --machine MACHINE
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ccstore
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ccstore
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ccstore -d ccstore"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  server:
+    build:
+      context: ..
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      CCSTORE_DATABASE_URL: postgres://ccstore:${POSTGRES_PASSWORD}@db:5432/ccstore?sslmode=disable
+      CCSTORE_LISTEN: :8080
+    ports:
+      # Bind to one interface (e.g. the Tailscale IP) rather than 0.0.0.0.
+      - "${CCSTORE_BIND:-127.0.0.1}:${CCSTORE_PORT:-8080}:8080"
+
+volumes:
+  pgdata:
