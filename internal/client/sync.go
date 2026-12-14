@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -43,12 +44,15 @@ type Options struct {
 	DryRun  bool
 	Timeout time.Duration // HTTP timeout per request
 	Log     io.Writer     // one line per action
+	// Only restricts the run to these local paths (relative to the Claude
+	// dir, slash-separated) and skips transcripts. Used by the edit hooks.
+	Only []string
 }
 
 // Report counts what a run did.
 type Report struct {
 	Pushed, Pulled, Deleted, Merged, Conflicts, Diverged, Skipped, Errors int
-	TranscriptLinesUp, TranscriptLinesDown                               int
+	TranscriptLinesUp, TranscriptLinesDown                                int
 }
 
 func (r *Report) String() string {
@@ -107,6 +111,10 @@ func Run(ctx context.Context, cfg *Config, opts Options) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	return runStore(ctx, cfg, opts, cl, store)
+}
+
+func runStore(ctx context.Context, cfg *Config, opts Options, cl *HTTP, store int64) (*Report, error) {
 	projects, err := cl.ListProjects(ctx, store)
 	if err != nil {
 		return nil, err
@@ -132,7 +140,7 @@ func Run(ctx context.Context, cfg *Config, opts Options) (*Report, error) {
 			return &e.rep, err
 		}
 	}
-	if !cfg.NoTranscripts {
+	if !cfg.NoTranscripts && opts.Only == nil {
 		if err := e.syncTranscripts(ctx); err != nil {
 			return &e.rep, err
 		}
@@ -191,8 +199,15 @@ func (e *engine) syncFiles(ctx context.Context) error {
 		}
 		return entries[k]
 	}
+	var only map[string]bool
+	if e.opts.Only != nil {
+		only = map[string]bool{}
+		for _, p := range e.opts.Only {
+			only[p] = true
+		}
+	}
 	err := e.walk(func(rel, abs string, size int64) {
-		if !e.cfg.Allowed(rel) {
+		if !e.cfg.Allowed(rel) || (only != nil && !only[rel]) {
 			return
 		}
 		if size > MaxFileSize {
@@ -221,7 +236,7 @@ func (e *engine) syncFiles(ctx context.Context) error {
 			continue
 		}
 		rel := e.pm.ToLocal(r.Path)
-		if !SafeRel(rel) || !e.cfg.Allowed(rel) {
+		if !SafeRel(rel) || !e.cfg.Allowed(rel) || (only != nil && !only[rel]) {
 			continue
 		}
 		get(r.Path, r.Scope).remote = r
@@ -499,11 +514,11 @@ func (e *engine) syncTranscripts(ctx context.Context) error {
 		case !ok:
 		case n == k:
 			if n > 0 && t.shas[n-1] != r.LastSHA {
-				e.diverged(id)
+				e.fork(ctx, id, t, rmap)
 			}
 		case n > k:
 			if k > 0 && t.shas[k-1] != r.LastSHA {
-				e.diverged(id)
+				e.fork(ctx, id, t, rmap)
 			} else if e.opts.Mode.push() {
 				e.uploadLines(ctx, id, t, k, r.LastSHA)
 			}
@@ -517,15 +532,21 @@ func (e *engine) syncTranscripts(ctx context.Context) error {
 				if n > 0 {
 					prev = t.shas[n-1]
 				}
-				e.downloadLines(ctx, id, t.abs, n, prev, k)
+				if e.downloadLines(ctx, id, t.abs, n, prev, k) {
+					e.fork(ctx, id, t, rmap)
+				}
 			}
 		}
+	}
+	ownForks := map[string]bool{}
+	for id := range local {
+		ownForks[forkID(id, e.cfg.Machine)] = true
 	}
 	if !e.opts.Mode.pull() {
 		return nil
 	}
 	for _, r := range remote {
-		if _, ok := local[r.SessionID]; ok || r.Count == 0 || !SafeRel(r.SessionID) || strings.Contains(r.SessionID, "/") {
+		if _, ok := local[r.SessionID]; ok || ownForks[r.SessionID] || r.Count == 0 || !SafeRel(r.SessionID) || strings.Contains(r.SessionID, "/") {
 			continue
 		}
 		dir := e.pm.LocalDir(r.ProjectID)
@@ -540,7 +561,46 @@ func (e *engine) syncTranscripts(ctx context.Context) error {
 
 func (e *engine) diverged(id string) {
 	e.rep.Diverged++
-	e.logf("diverged transcript %s: local and server histories differ, left as is", id)
+	e.logf("diverged transcript %s: this machine's copy differs from the server's", id)
+}
+
+// forkID derives a stable session id for this machine's fork of a session,
+// so repeated runs keep appending to the same fork.
+func forkID(session, machine string) string {
+	h := sha256.Sum256([]byte("ccstore-fork\x00" + session + "\x00" + machine))
+	b := h[:16]
+	b[6] = b[6]&0x0f | 0x50 // version 5 style
+	b[8] = b[8]&0x3f | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// fork handles a diverged transcript: the server keeps its history, and this
+// machine's copy is uploaded as a new conversation (session id rewritten, as
+// `claude --fork-session` would), so other machines can still read it. The
+// local file is left untouched.
+func (e *engine) fork(ctx context.Context, id string, t *localTranscript, rmap map[string]api.TranscriptMeta) {
+	e.diverged(id)
+	if !e.opts.Mode.push() || len(t.lines) == 0 {
+		return
+	}
+	fid := forkID(id, e.cfg.Machine)
+	ft := &localTranscript{rel: t.rel, abs: t.abs, project: t.project}
+	for _, l := range t.lines {
+		l = strings.ReplaceAll(l, `"`+id+`"`, `"`+fid+`"`) // the "sessionId" values
+		ft.lines = append(ft.lines, l)
+		ft.shas = append(ft.shas, sha([]byte(l)))
+	}
+	r, ok := rmap[fid]
+	k := r.Count
+	if ok && (k > len(ft.lines) || (k > 0 && ft.shas[k-1] != r.LastSHA)) {
+		e.logf("fork %s of %s has diverged too, left as is", fid, id)
+		return
+	}
+	if k == len(ft.lines) {
+		return
+	}
+	e.logf("upload this machine's copy of %s as forked conversation %s", id, fid)
+	e.uploadLines(ctx, fid, ft, k, r.LastSHA)
 }
 
 func (e *engine) uploadLines(ctx context.Context, id string, t *localTranscript, from int, prev string) {
@@ -570,23 +630,23 @@ func (e *engine) uploadLines(ctx context.Context, id string, t *localTranscript,
 	}
 }
 
-// downloadLines appends server lines [from, to) to a local transcript.
-func (e *engine) downloadLines(ctx context.Context, id, abs string, from int, prev string, to int) {
+// downloadLines appends server lines [from, to) to a local transcript. It
+// reports whether the server refused because the histories diverged.
+func (e *engine) downloadLines(ctx context.Context, id, abs string, from int, prev string, to int) (diverged bool) {
 	e.logf("pull transcript %s (%d lines)", id, to-from)
 	if e.opts.DryRun {
-		return
+		return false
 	}
 	var buf bytes.Buffer
 	got := 0
 	for from+got < to {
 		lines, err := e.cl.GetTranscript(ctx, e.store, id, from+got, prev)
 		if errors.Is(err, ErrConflict) {
-			e.diverged(id)
-			return
+			return true
 		}
 		if err != nil {
 			e.fail("pull transcript "+id, err)
-			return
+			return false
 		}
 		if len(lines) == 0 {
 			break
@@ -599,16 +659,16 @@ func (e *engine) downloadLines(ctx context.Context, id, abs string, from int, pr
 		prev = sha([]byte(lines[len(lines)-1]))
 	}
 	if got == 0 {
-		return
+		return false
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		e.fail("pull transcript "+id, err)
-		return
+		return false
 	}
 	f, err := os.OpenFile(abs, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		e.fail("pull transcript "+id, err)
-		return
+		return false
 	}
 	_, err = f.Write(buf.Bytes())
 	if cerr := f.Close(); err == nil {
@@ -616,7 +676,8 @@ func (e *engine) downloadLines(ctx context.Context, id, abs string, from int, pr
 	}
 	if err != nil {
 		e.fail("pull transcript "+id, err)
-		return
+		return false
 	}
 	e.rep.TranscriptLinesDown += got
+	return false
 }

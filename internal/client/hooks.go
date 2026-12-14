@@ -9,12 +9,20 @@ import (
 	"strings"
 )
 
-// Hook commands ccstore installs into settings.json. SessionStart output is
-// added to Claude's context, so --hook prints nothing to stdout.
-var hookCommands = map[string]string{
-	"SessionStart": "ccstore pull --hook",
-	"Stop":         "ccstore push --hook --background",
-	"SessionEnd":   "ccstore push --hook --background",
+// editTools are the Claude Code tools that write files.
+const editTools = "Edit|Write|MultiEdit|NotebookEdit"
+
+type hookSpec struct{ command, matcher string }
+
+// Hook commands ccstore installs into settings.json. They never print to
+// stdout (SessionStart output would enter Claude's context).
+var hookCommands = map[string]hookSpec{
+	"SessionStart":     {command: "ccstore hook session-start"},
+	"UserPromptSubmit": {command: "ccstore hook prompt"},
+	"PreToolUse":       {command: "ccstore hook pre-edit", matcher: editTools},
+	"PostToolUse":      {command: "ccstore hook post-edit", matcher: editTools},
+	"Stop":             {command: "ccstore hook stop"},
+	"SessionEnd":       {command: "ccstore hook session-end"},
 }
 
 func isOurs(cmd string) bool { return strings.HasPrefix(strings.TrimSpace(cmd), "ccstore ") }
@@ -42,7 +50,7 @@ func InstallHooks(claudeDir string, remove bool) (string, error) {
 	if hooks == nil {
 		hooks = map[string]any{}
 	}
-	for event, command := range hookCommands {
+	for event, spec := range hookCommands {
 		groups, _ := hooks[event].([]any)
 		var kept []any
 		for _, g := range groups {
@@ -66,9 +74,13 @@ func InstallHooks(claudeDir string, remove bool) (string, error) {
 			}
 		}
 		if !remove {
-			kept = append(kept, map[string]any{"hooks": []any{
-				map[string]any{"type": "command", "command": command, "timeout": 30},
-			}})
+			group := map[string]any{"hooks": []any{
+				map[string]any{"type": "command", "command": spec.command, "timeout": 30},
+			}}
+			if spec.matcher != "" {
+				group["matcher"] = spec.matcher
+			}
+			kept = append(kept, group)
 		}
 		if len(kept) > 0 {
 			hooks[event] = kept

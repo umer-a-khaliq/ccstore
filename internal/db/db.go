@@ -454,3 +454,72 @@ func PutProject(ctx context.Context, tx pgx.Tx, store int64, p api.Project) erro
 		store, p.ProjectID, p.Machine, p.LocalDir)
 	return err
 }
+
+// LeaseHeldError is returned when another session holds a live lease.
+type LeaseHeldError struct{ Holder api.Lease }
+
+func (e *LeaseHeldError) Error() string {
+	return fmt.Sprintf("held by session %s on %s (%s) until %s", e.Holder.Session, e.Holder.Machine, e.Holder.User,
+		e.Holder.ExpiresAt.Format(time.RFC3339))
+}
+
+// AcquireLease takes or renews a lease. It succeeds when the key is free,
+// expired, or already held by the same session; otherwise LeaseHeldError.
+func AcquireLease(ctx context.Context, tx pgx.Tx, store int64, req api.LeaseRequest, uid int64, machine string) (api.Lease, error) {
+	l := api.Lease{Kind: req.Kind, Key: req.Key, Session: req.Session, Machine: machine}
+	err := tx.QueryRow(ctx, `INSERT INTO leases AS l (store_id, kind, key, holder_session, holder_user, machine, acquired_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, now(), now() + make_interval(secs => $7))
+		ON CONFLICT (store_id, kind, key) DO UPDATE SET
+			acquired_at = CASE WHEN l.holder_session = EXCLUDED.holder_session AND l.expires_at > now()
+			                   THEN l.acquired_at ELSE now() END,
+			holder_session = EXCLUDED.holder_session, holder_user = EXCLUDED.holder_user,
+			machine = EXCLUDED.machine, expires_at = EXCLUDED.expires_at
+		WHERE l.holder_session = EXCLUDED.holder_session OR l.expires_at <= now()
+		RETURNING acquired_at, expires_at`,
+		store, req.Kind, req.Key, req.Session, uid, machine, float64(req.TTLSeconds)).Scan(&l.AcquiredAt, &l.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		held := api.Lease{Kind: req.Kind, Key: req.Key}
+		err = tx.QueryRow(ctx, `SELECT l.holder_session, COALESCE(u.name, ''), l.machine, l.acquired_at, l.expires_at
+			FROM leases l LEFT JOIN users u ON u.id = l.holder_user
+			WHERE l.store_id = $1 AND l.kind = $2 AND l.key = $3`, store, req.Kind, req.Key).
+			Scan(&held.Session, &held.User, &held.Machine, &held.AcquiredAt, &held.ExpiresAt)
+		if err != nil {
+			return l, err
+		}
+		return l, &LeaseHeldError{Holder: held}
+	}
+	return l, err
+}
+
+// ListLeases returns the live leases of a store.
+func ListLeases(ctx context.Context, tx pgx.Tx, store int64) ([]api.Lease, error) {
+	rows, err := tx.Query(ctx, `SELECT l.kind, l.key, l.holder_session, COALESCE(u.name, ''), l.machine, l.acquired_at, l.expires_at
+		FROM leases l LEFT JOIN users u ON u.id = l.holder_user
+		WHERE l.store_id = $1 AND l.expires_at > now() ORDER BY l.kind, l.key`, store)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (api.Lease, error) {
+		var l api.Lease
+		err := r.Scan(&l.Kind, &l.Key, &l.Session, &l.User, &l.Machine, &l.AcquiredAt, &l.ExpiresAt)
+		return l, err
+	})
+}
+
+// ReleaseLeases drops leases held by session (all of them, or the one kind/key
+// given). With force, it drops kind/key whoever holds it.
+func ReleaseLeases(ctx context.Context, tx pgx.Tx, store int64, session, kind, key string, force bool) (int64, error) {
+	var sql string
+	var args []any
+	switch {
+	case force:
+		sql, args = "DELETE FROM leases WHERE store_id = $1 AND kind = $2 AND key = $3", []any{store, kind, key}
+	case kind != "":
+		sql, args = "DELETE FROM leases WHERE store_id = $1 AND holder_session = $2 AND kind = $3 AND key = $4",
+			[]any{store, session, kind, key}
+	default:
+		sql, args = "DELETE FROM leases WHERE store_id = $1 AND holder_session = $2", []any{store, session}
+	}
+	ct, err := tx.Exec(ctx, sql, args...)
+	return ct.RowsAffected(), err
+}

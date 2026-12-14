@@ -35,7 +35,11 @@ Client:
   ccstore project list
   ccstore project link PROJECT_ID PATH   map a shared project id to a local folder
   ccstore project unlink PROJECT_ID
-  ccstore hooks install | uninstall      SessionStart pull, Stop/SessionEnd push
+  ccstore hooks install | uninstall      install the Claude Code hooks below
+  ccstore hook EVENT                     run as a hook (reads Claude's JSON on stdin):
+                                         session-start | prompt | pre-edit | post-edit | stop | session-end
+  ccstore lease list                     who is working on which conversation or file
+  ccstore lease break KIND KEY           drop a lease left by a crashed session (KIND: session | file)
 
 Server (database URL from --db or CCSTORE_DATABASE_URL):
   ccstore server [--listen :8080]
@@ -68,6 +72,10 @@ func main() {
 		err = runProject(ctx, args)
 	case "hooks":
 		err = runHooks(args)
+	case "hook":
+		os.Exit(runHook(ctx, args))
+	case "lease":
+		err = runLease(ctx, args)
 	case "version":
 		fmt.Println("ccstore", version)
 	case "help", "-h", "--help":
@@ -232,6 +240,8 @@ func runSync(ctx context.Context, cmd string, args []string) error {
 	hook := fs.Bool("hook", false, "run as a Claude Code hook: log to file, never fail")
 	background := fs.Bool("background", false, "detach and return at once")
 	timeout := fs.Duration("timeout", 60*time.Second, "per-request timeout")
+	release := fs.String("release-session", "", "after the run, release this session's leases")
+	renew := fs.String("renew-session", "", "after the run, renew this session's conversation lease")
 	_ = fs.Parse(args)
 	timeoutSet := false
 	fs.Visit(func(f *flag.Flag) { timeoutSet = timeoutSet || f.Name == "timeout" })
@@ -262,6 +272,25 @@ func runSync(ctx context.Context, cmd string, args []string) error {
 		}
 	}
 	err := doSync(ctx, cmd, *hook, *timeout, out)
+	if *renew != "" {
+		if cfg, cerr := client.LoadConfig(); cerr == nil {
+			if rerr := client.RenewSessionLease(ctx, cfg, *renew); rerr != nil {
+				var held *client.LeaseHeldError
+				if errors.As(rerr, &held) {
+					fmt.Fprintln(out, "renew lease: conversation now", held)
+				} else {
+					fmt.Fprintln(out, "renew lease:", rerr)
+				}
+			}
+		}
+	}
+	if *release != "" {
+		if rerr := releaseSession(ctx, *release); rerr != nil {
+			fmt.Fprintln(out, "release leases:", rerr)
+		} else {
+			fmt.Fprintln(out, "released leases of session", *release)
+		}
+	}
 	if err != nil && *hook {
 		fmt.Fprintln(out, "error:", err)
 		return nil
@@ -395,4 +424,78 @@ func runHooks(args []string) error {
 	}
 	fmt.Printf("hooks %sed in %s\n", args[0], p)
 	return nil
+}
+
+func releaseSession(ctx context.Context, session string) error {
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		return err
+	}
+	cl := client.NewHTTP(cfg, 10*time.Second)
+	store, _, err := client.ResolveStore(ctx, cfg, cl)
+	if err != nil {
+		return err
+	}
+	return cl.ReleaseLeases(ctx, store, client.LeaseHolder(cfg.Machine, session), "", "", false)
+}
+
+// runHook handles `ccstore hook EVENT` and returns the process exit code:
+// 2 blocks the prompt or tool call (message on stderr), anything else allows.
+func runHook(ctx context.Context, args []string) int {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: ccstore hook", strings.Join(client.HookEvents, "|"))
+		return 0
+	}
+	in := client.ParseHookInput(os.Stdin)
+	logf, err := openLog()
+	if err != nil {
+		return 0
+	}
+	defer logf.Close()
+	fmt.Fprintf(logf, "%s hook %s session=%s (pid %d)\n", time.Now().Format(time.RFC3339), args[0], in.SessionID, os.Getpid())
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		fmt.Fprintln(logf, "hook:", err)
+		return 0
+	}
+	res := client.RunHook(ctx, cfg, args[0], in, logf)
+	if len(res.Background) > 0 {
+		if err := client.Detach(res.Background, logf); err != nil {
+			fmt.Fprintln(logf, "detach:", err)
+		}
+	}
+	if res.Block {
+		fmt.Fprintln(os.Stderr, res.Message)
+		return 2
+	}
+	return 0
+}
+
+func runLease(ctx context.Context, args []string) error {
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		return err
+	}
+	cl := client.NewHTTP(cfg, 15*time.Second)
+	store, _, err := client.ResolveStore(ctx, cfg, cl)
+	if err != nil {
+		return err
+	}
+	switch {
+	case len(args) == 0 || args[0] == "list":
+		leases, err := cl.ListLeases(ctx, store)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "KIND\tKEY\tUSER\tMACHINE\tSESSION\tSINCE\tEXPIRES")
+		for _, l := range leases {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", l.Kind, l.Key, l.User, l.Machine, l.Session,
+				l.AcquiredAt.Local().Format(time.DateTime), l.ExpiresAt.Local().Format(time.DateTime))
+		}
+		return tw.Flush()
+	case args[0] == "break" && len(args) == 3:
+		return cl.ReleaseLeases(ctx, store, "", args[1], args[2], true)
+	}
+	return errors.New("usage: ccstore lease list | break KIND KEY")
 }

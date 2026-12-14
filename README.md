@@ -45,8 +45,28 @@ Change the defaults with `include`, `exclude` and `machine_scoped` in the client
   - `*.jsonl` is merged as a union of lines.
   - Anything else keeps the server copy and saves yours beside it as
     `NAME.conflict-<machine>-<time>.ext`. Nothing is dropped.
-- Transcripts only ever grow. If the same session gained different lines on two machines, it is
-  reported as *diverged* and left alone.
+- Transcripts only ever grow. If the same conversation gained different lines on two machines,
+  the server keeps the first. The second machine's copy is uploaded as a new forked conversation,
+  with its own session id, so both histories survive.
+
+## One writer at a time (leases)
+
+Anyone can *read* any synced conversation or file. *Writing* is guarded by **leases**: locks that
+expire on their own, held on the server and named after the machine and Claude Code session that
+holds them. Leases are taken by the hooks:
+
+| When | What happens |
+|---|---|
+| Prompt submitted | The session claims the conversation (1 h lease, renewed on every prompt, edit and response). If another machine holds it, the prompt is refused with who has it and how to fork. If the server has newer lines than the session loaded, the prompt is refused with `ccstore pull && claude --resume <id>`. |
+| Before Claude edits a synced file | The session takes a 2-minute lease on that file (another session gets "being edited by …"). Read before write: if the server's copy is newer, it is pulled and the edit refused once, so Claude re-reads it. |
+| After the edit | The file is uploaded at once and its lease released. |
+| Session ends | Final push, then all of the session's leases are released. |
+
+This applies to one person too: two sessions on one PC lock each other out of the same file.
+Leases **fail open**: if the server can't be reached, work continues (hooks then skip the server
+for 60 s) and conflicts are resolved at the next sync. A lease left by a crashed session expires
+by itself, or `ccstore lease break session <id>` frees it. `ccstore lease list` shows who is working
+on what.
 
 ## Quick start
 
@@ -66,11 +86,11 @@ go install github.com/umer-a-khaliq/ccstore/cmd/ccstore@latest   # or download a
 ccstore login --server http://myserver:8080 --token ccs_...
 ccstore status          # dry run: what would move
 ccstore sync            # first sync
-ccstore hooks install   # pull on SessionStart, push on Stop/SessionEnd
+ccstore hooks install   # see "One writer at a time" below
 ```
 
-Hooks log to `~/.config/ccstore/ccstore.log`. They never print to Claude's context, never fail
-the session, and give up after 10 s when the server is unreachable.
+Hooks log to `~/.config/ccstore/ccstore.log`. They never print to Claude's context, block only to
+protect a conversation or file another session is writing, and fail open when the server is down.
 
 ## Commands
 
@@ -79,6 +99,8 @@ ccstore login --server URL --token TOKEN [--machine NAME]
 ccstore status | sync | push | pull   [--hook] [--background] [--timeout 60s]
 ccstore project list | link ID PATH | unlink ID
 ccstore hooks install | uninstall
+ccstore hook EVENT                               (run by Claude Code; JSON on stdin)
+ccstore lease list | break KIND KEY
 ccstore server [--listen :8080]                  (CCSTORE_DATABASE_URL)
 ccstore admin user add NAME
 ccstore admin token create --user NAME --machine NAME | list | revoke ID

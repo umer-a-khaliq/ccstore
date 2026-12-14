@@ -28,7 +28,9 @@ type machine struct {
 	cfg                *client.Config
 }
 
-func (m *machine) claude(p string) string { return filepath.Join(m.home, ".claude", filepath.FromSlash(p)) }
+func (m *machine) claude(p string) string {
+	return filepath.Join(m.home, ".claude", filepath.FromSlash(p))
+}
 
 func (m *machine) write(t *testing.T, p, content string) {
 	t.Helper()
@@ -82,7 +84,7 @@ func setup(t *testing.T) (*db.DB, *httptest.Server) {
 		t.Fatal(err)
 	}
 	// Start from an empty schema.
-	_, err = d.Pool.Exec(ctx, `DROP TABLE IF EXISTS projects, transcript_lines, transcripts, file_versions, files,
+	_, err = d.Pool.Exec(ctx, `DROP TABLE IF EXISTS leases, projects, transcript_lines, transcripts, file_versions, files,
 		members, stores, tokens, users, schema_migrations CASCADE;
 		DROP FUNCTION IF EXISTS ccstore_can_write(bigint), ccstore_can_read(bigint), ccstore_uid()`)
 	if err != nil {
@@ -236,14 +238,39 @@ func TestDivergedTranscript(t *testing.T) {
 	d.CreateUser(context.Background(), "umer")
 	a := newMachine(t, d, srv, "umer", "dune", "home")
 	b := newMachine(t, d, srv, "umer", "tc1", "home")
-	a.write(t, "projects/-code/s.jsonl", "{\"n\":1}\n{\"a\":2}\n")
-	b.write(t, "projects/-code/s.jsonl", "{\"n\":1}\n{\"b\":2}\n")
+	const sid = "0c9d3a52-1111-4222-8333-444455556666"
+	line := func(kv string) string { return `{"sessionId":"` + sid + `",` + kv + "}\n" }
+	a.write(t, "projects/-code/"+sid+".jsonl", line(`"n":1`)+line(`"a":2`))
+	b.write(t, "projects/-code/"+sid+".jsonl", line(`"n":1`)+line(`"b":2`))
 	a.sync(t, client.ModeSync)
-	if rep := b.sync(t, client.ModeSync); rep.Diverged != 1 {
-		t.Fatalf("expected divergence, got %s", rep)
+	if rep := b.sync(t, client.ModeSync); rep.Diverged != 1 || rep.TranscriptLinesUp != 2 {
+		t.Fatalf("expected divergence + fork upload, got %s", rep)
 	}
-	if got := b.read(t, "projects/-code/s.jsonl"); got != "{\"n\":1}\n{\"b\":2}\n" {
+	if got := b.read(t, "projects/-code/"+sid+".jsonl"); got != line(`"n":1`)+line(`"b":2`) {
 		t.Fatalf("diverged transcript was modified: %q", got)
+	}
+	// The fork reaches A as a separate conversation with its own session id.
+	a.sync(t, client.ModeSync)
+	files, _ := filepath.Glob(a.claude("projects/-code/*.jsonl"))
+	if len(files) != 2 {
+		t.Fatalf("A transcripts: %v", files)
+	}
+	for _, f := range files {
+		if strings.Contains(f, sid) {
+			continue
+		}
+		b, _ := os.ReadFile(f)
+		fid := strings.TrimSuffix(filepath.Base(f), ".jsonl")
+		if !strings.Contains(string(b), `"sessionId":"`+fid+`"`) || !strings.Contains(string(b), `"b":2`) || strings.Contains(string(b), sid) {
+			t.Fatalf("fork content: %s", b)
+		}
+	}
+	// Repeated runs neither re-upload the fork nor pull it back onto B.
+	if rep := b.sync(t, client.ModeSync); rep.TranscriptLinesUp != 0 || rep.TranscriptLinesDown != 0 {
+		t.Fatalf("fork not idempotent: %s", rep)
+	}
+	if m, _ := filepath.Glob(b.claude("projects/-code/*.jsonl")); len(m) != 1 {
+		t.Fatalf("B pulled its own fork: %v", m)
 	}
 }
 

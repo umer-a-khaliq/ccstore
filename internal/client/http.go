@@ -162,3 +162,48 @@ func (h *HTTP) PutProject(ctx context.Context, store int64, p api.Project) error
 	_, _, err := h.do(ctx, http.MethodPut, storePath(store, "/projects"), nil, map[string]string{"Content-Type": "application/json"}, body)
 	return err
 }
+
+// LeaseHeldError reports who holds a lease we could not take.
+type LeaseHeldError struct{ Holder api.Lease }
+
+func (e *LeaseHeldError) Error() string {
+	return fmt.Sprintf("held by %s on %s (session %s)", e.Holder.User, e.Holder.Machine, e.Holder.Session)
+}
+
+// AcquireLease takes or renews a lease; *LeaseHeldError if someone else has it.
+func (h *HTTP) AcquireLease(ctx context.Context, store int64, req api.LeaseRequest) (api.Lease, error) {
+	body, _ := json.Marshal(req)
+	var l api.Lease
+	_, data, err := h.do(ctx, http.MethodPost, storePath(store, "/leases"), nil, map[string]string{"Content-Type": "application/json"}, body)
+	if errors.Is(err, ErrConflict) {
+		var e api.Error
+		if json.Unmarshal(data, &e) == nil && e.Holder != nil {
+			return l, &LeaseHeldError{Holder: *e.Holder}
+		}
+	}
+	if err != nil {
+		return l, err
+	}
+	return l, json.Unmarshal(data, &l)
+}
+
+func (h *HTTP) ListLeases(ctx context.Context, store int64) ([]api.Lease, error) {
+	var out []api.Lease
+	err := h.getJSON(ctx, storePath(store, "/leases"), nil, &out)
+	return out, err
+}
+
+// ReleaseLeases drops leases held by session (kind/key empty = all of them).
+// With force, drops kind/key whoever holds it.
+func (h *HTTP) ReleaseLeases(ctx context.Context, store int64, session, kind, key string, force bool) error {
+	q := url.Values{"session": {session}}
+	if kind != "" {
+		q.Set("kind", kind)
+		q.Set("key", key)
+	}
+	if force {
+		q.Set("force", "true")
+	}
+	_, _, err := h.do(ctx, http.MethodDelete, storePath(store, "/leases"), q, nil, nil)
+	return err
+}

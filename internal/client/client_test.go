@@ -62,12 +62,12 @@ func TestEncodeDir(t *testing.T) {
 func TestPathMap(t *testing.T) {
 	m := NewPathMap("/home/umer", map[string]string{"lightup": "C--code-lightup"})
 	for local, logical := range map[string]string{
-		"-home-umer":       "~",
-		"-home-umer-foo":   "~-foo",
-		"-home-umerx":      "-home-umerx",
-		"-code":            "-code",
-		"C--code-lightup":  "lightup",
-		"projects":         "projects",
+		"-home-umer":      "~",
+		"-home-umer-foo":  "~-foo",
+		"-home-umerx":     "-home-umerx",
+		"-code":           "-code",
+		"C--code-lightup": "lightup",
+		"projects":        "projects",
 	} {
 		if got := m.ProjectID(local); got != logical {
 			t.Errorf("ProjectID(%q) = %q, want %q", local, got, logical)
@@ -177,7 +177,7 @@ func TestInstallHooks(t *testing.T) {
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, "settings.json"))
 	s := string(b)
-	if strings.Count(s, "ccstore push --hook") != 2 || strings.Count(s, "ccstore pull --hook") != 1 ||
+	if strings.Count(s, "ccstore hook ") != 6 || strings.Count(s, `"matcher": "Edit|Write|MultiEdit|NotebookEdit"`) != 2 ||
 		!strings.Contains(s, "notify-send done") || !strings.Contains(s, `"model": "x"`) {
 		t.Fatalf("install:\n%s", s)
 	}

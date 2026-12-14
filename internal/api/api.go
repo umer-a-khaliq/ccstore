@@ -41,6 +41,27 @@ type PutResult struct {
 type Error struct {
 	Error   string `json:"error"`
 	Current int64  `json:"current,omitempty"` // on version conflicts: the server's version
+	Holder  *Lease `json:"holder,omitempty"`  // on lease conflicts: who holds it
+}
+
+// Lease is a self-expiring lock. Kind "session" lets one Claude Code session
+// continue a conversation; kind "file" guards a single edit of a synced file.
+type Lease struct {
+	Kind       string    `json:"kind"`
+	Key        string    `json:"key"`
+	Session    string    `json:"session"`
+	User       string    `json:"user,omitempty"`
+	Machine    string    `json:"machine,omitempty"`
+	AcquiredAt time.Time `json:"acquired_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// LeaseRequest is the body of POST /v1/stores/{store}/leases (acquire or renew).
+type LeaseRequest struct {
+	Kind       string `json:"kind"`
+	Key        string `json:"key"`
+	Session    string `json:"session"`
+	TTLSeconds int    `json:"ttl_seconds"`
 }
 
 // TranscriptMeta describes one session transcript held by the server.

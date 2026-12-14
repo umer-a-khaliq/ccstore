@@ -68,20 +68,47 @@ and the hash of line n-1 with the server's count k and hash of line k-1.
   `prev_sha` against line k-1.
 - n < k, prefixes match: download k-n lines and append them. This is skipped while the local file
   ends mid-line (Claude is writing it).
-- Prefixes differ: *diverged*. This is reported and nothing is written. It happens when the same
-  session continued on two machines.
+- Prefixes differ: *diverged*. This happens when the same session continued on two machines. The
+  local copy goes up as a fork (see Forks).
 - A session only on the server is created locally under the mapped project folder.
+
+## Leases
+
+Table `leases (store, kind, key, holder_session, machine, user, expires_at)`, under the same RLS.
+`kind` is `session` (key: Claude Code session id) or `file` (key: `scope:logical path`). The holder
+is `<machine>/<session id>`. The session id alone is not enough, because a conversation resumed on
+another machine keeps its id.
+
+Acquire is one statement: `INSERT … ON CONFLICT DO UPDATE … WHERE holder = new holder OR expired`.
+No row back means the lease is held, and the server answers 409 with the holder. The same call
+renews. Release deletes by holder (all of a session's leases, or one), or by kind and key with
+`force` (`ccstore lease break`).
 
 ## Hooks
 
-`ccstore hooks install` adds these to `settings.json`:
-- `SessionStart`: `ccstore pull --hook`
-- `Stop` and `SessionEnd`: `ccstore push --hook --background`
+`ccstore hooks install` adds `ccstore hook <event>` for these events. Claude Code passes JSON on
+stdin. Exit code 2 with a message on stderr blocks a prompt (`UserPromptSubmit`) or a tool call
+(`PreToolUse`). The hooks never write to stdout, because `SessionStart` and `UserPromptSubmit`
+stdout would enter Claude's context.
 
-`--hook` logs to `ccstore.log`, prints nothing (SessionStart output would enter Claude's
-context), exits 0 on every error, uses a 10 s HTTP timeout, and skips the run if another sync
-holds the lock. `--background` re-executes the binary detached (setsid on Unix,
-DETACHED_PROCESS on Windows).
+| Event | Hook | Action |
+|---|---|---|
+| SessionStart | `session-start` | `pull` (10 s timeout) |
+| UserPromptSubmit | `prompt` | acquire or renew the session lease; refuse if held elsewhere, or if the server has lines the local transcript lacks |
+| PreToolUse `Edit\|Write\|MultiEdit\|NotebookEdit` | `pre-edit` | synced path only: file lease, renew the session lease, pull that one file; refuse once if it changed |
+| PostToolUse (same matcher) | `post-edit` | push that one file, release its lease |
+| Stop | `stop` | detached `push --renew-session` |
+| SessionEnd | `session-end` | detached `push --release-session` (SessionEnd has a 1.5 s budget) |
+
+Fail open: any error allows the action. A transport error writes `~/.config/ccstore/offline`, and
+for 60 s after that the prompt and edit hooks skip the server entirely. Hook HTTP timeouts are 3 s.
+
+## Forks
+
+When a push finds a conversation diverged, the server's history stays. The local file is untouched
+and is uploaded as session `forkID(session, machine)`, a stable UUID derived from both, with its
+`"sessionId"` values rewritten. Later runs append to the same fork. The machine that made a fork
+never downloads it back.
 
 ## Known limits (v1)
 

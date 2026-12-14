@@ -53,6 +53,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /v1/stores/{store}/transcripts/{session}", s.store("writer", s.appendTranscript))
 	mux.Handle("GET /v1/stores/{store}/projects", s.store("reader", s.listProjects))
 	mux.Handle("PUT /v1/stores/{store}/projects", s.store("writer", s.putProject))
+	mux.Handle("GET /v1/stores/{store}/leases", s.store("reader", s.listLeases))
+	mux.Handle("POST /v1/stores/{store}/leases", s.store("writer", s.acquireLease))
+	mux.Handle("DELETE /v1/stores/{store}/leases", s.store("writer", s.releaseLeases))
 	return s.logRequests(mux)
 }
 
@@ -274,11 +277,61 @@ func (s *Server) putProject(w http.ResponseWriter, r *http.Request, store int64)
 	s.reply(w, p, err)
 }
 
+const maxLeaseTTL = 24 * 60 * 60
+
+func validKind(k string) bool { return k == "session" || k == "file" }
+
+func (s *Server) listLeases(w http.ResponseWriter, r *http.Request, store int64) {
+	var out []api.Lease
+	err := s.DB.AsUser(r.Context(), principal(r).UserID, func(tx pgx.Tx) (err error) {
+		out, err = db.ListLeases(r.Context(), tx, store)
+		return
+	})
+	s.reply(w, out, err)
+}
+
+func (s *Server) acquireLease(w http.ResponseWriter, r *http.Request, store int64) {
+	var req api.LeaseRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !validKind(req.Kind) || req.Key == "" ||
+		req.Session == "" || req.TTLSeconds < 1 || req.TTLSeconds > maxLeaseTTL {
+		writeErr(w, http.StatusBadRequest, "bad lease request")
+		return
+	}
+	p := principal(r)
+	var l api.Lease
+	err := s.DB.AsUser(r.Context(), p.UserID, func(tx pgx.Tx) (err error) {
+		l, err = db.AcquireLease(r.Context(), tx, store, req, p.UserID, p.Machine)
+		return
+	})
+	if err == nil {
+		l.User = p.User
+	}
+	s.reply(w, l, err)
+}
+
+func (s *Server) releaseLeases(w http.ResponseWriter, r *http.Request, store int64) {
+	q := r.URL.Query()
+	session, kind, key, force := q.Get("session"), q.Get("kind"), q.Get("key"), q.Get("force") == "true"
+	if (kind != "" && (!validKind(kind) || key == "")) || (force && kind == "") || (!force && session == "") {
+		writeErr(w, http.StatusBadRequest, "bad lease release")
+		return
+	}
+	var n int64
+	err := s.DB.AsUser(r.Context(), principal(r).UserID, func(tx pgx.Tx) (err error) {
+		n, err = db.ReleaseLeases(r.Context(), tx, store, session, kind, key, force)
+		return
+	})
+	s.reply(w, map[string]int64{"released": n}, err)
+}
+
 func (s *Server) reply(w http.ResponseWriter, v any, err error) {
 	var ce *db.ConflictError
+	var le *db.LeaseHeldError
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, v)
+	case errors.As(err, &le):
+		writeJSON(w, http.StatusConflict, api.Error{Error: "lease held", Holder: &le.Holder})
 	case errors.As(err, &ce):
 		writeJSON(w, http.StatusConflict, api.Error{Error: ce.Error(), Current: ce.Current})
 	case errors.Is(err, db.ErrDiverged):
