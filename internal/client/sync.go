@@ -156,6 +156,9 @@ type entry struct {
 
 // walk calls fn for each regular file under the Claude dir (symlinks are skipped).
 func (e *engine) walk(fn func(rel, abs string, size int64)) error {
+	if _, err := os.Stat(e.dir); errors.Is(err, fs.ErrNotExist) {
+		return nil // fresh machine: nothing local yet, pull creates the dir
+	}
 	return filepath.WalkDir(e.dir, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if abs == e.dir {

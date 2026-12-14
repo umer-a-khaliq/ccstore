@@ -212,6 +212,25 @@ func TestTwoMachines(t *testing.T) {
 	}
 }
 
+func TestFreshMachine(t *testing.T) {
+	d, srv := setup(t)
+	d.CreateUser(context.Background(), "umer")
+	a := newMachine(t, d, srv, "umer", "dune", "home")
+	b := newMachine(t, d, srv, "umer", "tc1", "home")
+	a.write(t, "CLAUDE.md", "rules\n")
+	a.write(t, "projects/-code/s.jsonl", "{\"n\":1}\n")
+	a.sync(t, client.ModeSync)
+	if err := os.RemoveAll(b.cfg.ClaudeDir); err != nil { // no ~/.claude at all yet
+		t.Fatal(err)
+	}
+	if rep := b.sync(t, client.ModePull); rep.Pulled != 1 || rep.TranscriptLinesDown != 1 {
+		t.Fatalf("fresh pull: %s", rep)
+	}
+	if got := b.read(t, "CLAUDE.md"); got != "rules\n" {
+		t.Fatalf("CLAUDE.md = %q", got)
+	}
+}
+
 func TestDivergedTranscript(t *testing.T) {
 	d, srv := setup(t)
 	d.CreateUser(context.Background(), "umer")
