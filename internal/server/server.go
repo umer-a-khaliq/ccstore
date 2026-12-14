@@ -300,12 +300,9 @@ func (s *Server) acquireLease(w http.ResponseWriter, r *http.Request, store int6
 	p := principal(r)
 	var l api.Lease
 	err := s.DB.AsUser(r.Context(), p.UserID, func(tx pgx.Tx) (err error) {
-		l, err = db.AcquireLease(r.Context(), tx, store, req, p.UserID, p.Machine)
+		l, err = db.AcquireLease(r.Context(), tx, store, req, *p)
 		return
 	})
-	if err == nil {
-		l.User = p.User
-	}
 	s.reply(w, l, err)
 }
 
@@ -317,8 +314,9 @@ func (s *Server) releaseLeases(w http.ResponseWriter, r *http.Request, store int
 		return
 	}
 	var n int64
-	err := s.DB.AsUser(r.Context(), principal(r).UserID, func(tx pgx.Tx) (err error) {
-		n, err = db.ReleaseLeases(r.Context(), tx, store, session, kind, key, force)
+	p := principal(r)
+	err := s.DB.AsUser(r.Context(), p.UserID, func(tx pgx.Tx) (err error) {
+		n, err = db.ReleaseLeases(r.Context(), tx, store, p.TokenID, session, kind, key, force)
 		return
 	})
 	s.reply(w, map[string]int64{"released": n}, err)

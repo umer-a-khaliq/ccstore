@@ -75,11 +75,15 @@ and the hash of line n-1 with the server's count k and hash of line k-1.
 ## Leases
 
 Table `leases (store, kind, key, holder_session, machine, user, expires_at)`, under the same RLS.
-`kind` is `session` (key: Claude Code session id) or `file` (key: `scope:logical path`). The holder
-is `<machine>/<session id>`. The session id alone is not enough, because a conversation resumed on
-another machine keeps its id.
+`kind` is `session` (key: Claude Code session id) or `file` (key: `scope:logical path`).
 
-Acquire is one statement: `INSERT … ON CONFLICT DO UPDATE … WHERE holder = new holder OR expired`.
+**Who holds a lease is decided by the server:** the caller's token (one user on one machine) plus
+the Claude Code session id. The client also sends `<machine>/<session id>` for display, but the
+server never matches on it. Two users, or two OS accounts on one PC, can share a machine name and,
+after resuming the same conversation, a session id. Their tokens still differ. Release matches the
+token too, so nobody can drop another caller's lease except by an explicit `force` break.
+
+Acquire is one statement: `INSERT … ON CONFLICT DO UPDATE … WHERE (same token AND same session) OR expired`.
 No row back means the lease is held, and the server answers 409 with the holder. The same call
 renews. Release deletes by holder (all of a session's leases, or one), or by kind and key with
 `force` (`ccstore lease break`).

@@ -180,6 +180,7 @@ func (d *DB) RevokeToken(ctx context.Context, id int64) error {
 
 // Principal is the authenticated caller of a request.
 type Principal struct {
+	TokenID int64
 	UserID  int64
 	User    string
 	Machine string
@@ -189,16 +190,15 @@ type Principal struct {
 func (d *DB) Authenticate(ctx context.Context, token string) (*Principal, error) {
 	h := sha256.Sum256([]byte(token))
 	var p Principal
-	var tid int64
 	err := d.Pool.QueryRow(ctx, `SELECT t.id, u.id, u.name, t.machine FROM tokens t
-		JOIN users u ON u.id = t.user_id WHERE t.hash = $1 AND NOT t.revoked`, h[:]).Scan(&tid, &p.UserID, &p.User, &p.Machine)
+		JOIN users u ON u.id = t.user_id WHERE t.hash = $1 AND NOT t.revoked`, h[:]).Scan(&p.TokenID, &p.UserID, &p.User, &p.Machine)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	_, _ = d.Pool.Exec(ctx, "UPDATE tokens SET last_used = now() WHERE id = $1 AND (last_used IS NULL OR last_used < now() - interval '1 minute')", tid)
+	_, _ = d.Pool.Exec(ctx, "UPDATE tokens SET last_used = now() WHERE id = $1 AND (last_used IS NULL OR last_used < now() - interval '1 minute')", p.TokenID)
 	return &p, nil
 }
 
@@ -464,19 +464,23 @@ func (e *LeaseHeldError) Error() string {
 }
 
 // AcquireLease takes or renews a lease. It succeeds when the key is free,
-// expired, or already held by the same session; otherwise LeaseHeldError.
-func AcquireLease(ctx context.Context, tx pgx.Tx, store int64, req api.LeaseRequest, uid int64, machine string) (api.Lease, error) {
-	l := api.Lease{Kind: req.Kind, Key: req.Key, Session: req.Session, Machine: machine}
-	err := tx.QueryRow(ctx, `INSERT INTO leases AS l (store_id, kind, key, holder_session, holder_user, machine, acquired_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, now(), now() + make_interval(secs => $7))
+// expired, or already held by the same caller: the same token (server-side
+// identity: one user on one machine) and the same session. Otherwise
+// LeaseHeldError.
+func AcquireLease(ctx context.Context, tx pgx.Tx, store int64, req api.LeaseRequest, p Principal) (api.Lease, error) {
+	l := api.Lease{Kind: req.Kind, Key: req.Key, Session: req.Session, User: p.User, Machine: p.Machine}
+	err := tx.QueryRow(ctx, `INSERT INTO leases AS l (store_id, kind, key, holder_session, holder_token, holder_user, machine, acquired_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now() + make_interval(secs => $8))
 		ON CONFLICT (store_id, kind, key) DO UPDATE SET
-			acquired_at = CASE WHEN l.holder_session = EXCLUDED.holder_session AND l.expires_at > now()
+			acquired_at = CASE WHEN l.holder_session = EXCLUDED.holder_session AND l.holder_token = EXCLUDED.holder_token
+			                        AND l.expires_at > now()
 			                   THEN l.acquired_at ELSE now() END,
-			holder_session = EXCLUDED.holder_session, holder_user = EXCLUDED.holder_user,
-			machine = EXCLUDED.machine, expires_at = EXCLUDED.expires_at
-		WHERE l.holder_session = EXCLUDED.holder_session OR l.expires_at <= now()
+			holder_session = EXCLUDED.holder_session, holder_token = EXCLUDED.holder_token,
+			holder_user = EXCLUDED.holder_user, machine = EXCLUDED.machine, expires_at = EXCLUDED.expires_at
+		WHERE (l.holder_session = EXCLUDED.holder_session AND l.holder_token = EXCLUDED.holder_token)
+		   OR l.expires_at <= now()
 		RETURNING acquired_at, expires_at`,
-		store, req.Kind, req.Key, req.Session, uid, machine, float64(req.TTLSeconds)).Scan(&l.AcquiredAt, &l.ExpiresAt)
+		store, req.Kind, req.Key, req.Session, p.TokenID, p.UserID, p.Machine, float64(req.TTLSeconds)).Scan(&l.AcquiredAt, &l.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		held := api.Lease{Kind: req.Kind, Key: req.Key}
 		err = tx.QueryRow(ctx, `SELECT l.holder_session, COALESCE(u.name, ''), l.machine, l.acquired_at, l.expires_at
@@ -506,19 +510,21 @@ func ListLeases(ctx context.Context, tx pgx.Tx, store int64) ([]api.Lease, error
 	})
 }
 
-// ReleaseLeases drops leases held by session (all of them, or the one kind/key
-// given). With force, it drops kind/key whoever holds it.
-func ReleaseLeases(ctx context.Context, tx pgx.Tx, store int64, session, kind, key string, force bool) (int64, error) {
+// ReleaseLeases drops the caller's leases for a session (all of them, or the
+// one kind/key given); only leases taken with the caller's token match. With
+// force, it drops kind/key whoever holds it.
+func ReleaseLeases(ctx context.Context, tx pgx.Tx, store int64, token int64, session, kind, key string, force bool) (int64, error) {
 	var sql string
 	var args []any
 	switch {
 	case force:
 		sql, args = "DELETE FROM leases WHERE store_id = $1 AND kind = $2 AND key = $3", []any{store, kind, key}
 	case kind != "":
-		sql, args = "DELETE FROM leases WHERE store_id = $1 AND holder_session = $2 AND kind = $3 AND key = $4",
-			[]any{store, session, kind, key}
+		sql, args = "DELETE FROM leases WHERE store_id = $1 AND holder_token = $2 AND holder_session = $3 AND kind = $4 AND key = $5",
+			[]any{store, token, session, kind, key}
 	default:
-		sql, args = "DELETE FROM leases WHERE store_id = $1 AND holder_session = $2", []any{store, session}
+		sql, args = "DELETE FROM leases WHERE store_id = $1 AND holder_token = $2 AND holder_session = $3",
+			[]any{store, token, session}
 	}
 	ct, err := tx.Exec(ctx, sql, args...)
 	return ct.RowsAffected(), err

@@ -159,3 +159,45 @@ func TestHooksFailOpen(t *testing.T) {
 		t.Fatalf("blocked online: %s", r.Message)
 	}
 }
+
+// Leases belong to the server-side token, so callers that look identical from
+// the client side (same machine name, same resumed session id) still differ.
+func TestLeaseIdentityIsTheToken(t *testing.T) {
+	d, srv := setup(t)
+	ctx := context.Background()
+	_, store, _ := d.CreateUser(ctx, "umer")
+	bobID, _, _ := d.CreateUser(ctx, "bob")
+	if _, err := d.Pool.Exec(ctx, "INSERT INTO members (store_id, user_id, role) VALUES ($1, $2, 'writer')", store, bobID); err != nil {
+		t.Fatal(err)
+	}
+	const sid = "dddddddd-0000-4000-8000-000000000001"
+	umer := newMachine(t, d, srv, "umer", "dune", "home")
+	umer2 := newMachine(t, d, srv, "umer", "dune", "home") // second OS account, own token
+	bob := newMachine(t, d, srv, "bob", "dune", "home")    // another user, same machine name
+	bob.cfg.StoreID = store
+
+	if r := umer.hook(t, "prompt", client.HookInput{SessionID: sid}); r.Block {
+		t.Fatalf("umer blocked: %s", r.Message)
+	}
+	for _, m := range []*machine{umer2, bob} {
+		r := m.hook(t, "prompt", client.HookInput{SessionID: sid})
+		if !r.Block || !strings.Contains(r.Message, "umer on dune") {
+			t.Fatalf("%s took over umer's conversation: %+v", m.name, r)
+		}
+	}
+	// bob cannot release umer's lease by naming the same holder string.
+	if err := client.NewHTTP(bob.cfg, 5*time.Second).ReleaseLeases(ctx, store, client.LeaseHolder("dune", sid), "", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if r := bob.hook(t, "prompt", client.HookInput{SessionID: sid}); !r.Block {
+		t.Fatal("bob released umer's lease")
+	}
+	// Same for a file edit.
+	umer.write(t, "CLAUDE.md", "x\n")
+	if r := umer.hook(t, "pre-edit", editInput(sid, umer.claude("CLAUDE.md"))); r.Block {
+		t.Fatalf("umer edit blocked: %s", r.Message)
+	}
+	if r := bob.hook(t, "pre-edit", editInput(sid, bob.claude("CLAUDE.md"))); !r.Block {
+		t.Fatal("bob got umer's file lease")
+	}
+}
