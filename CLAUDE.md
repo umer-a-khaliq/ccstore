@@ -20,4 +20,4 @@ through Postgres. Open source, MIT. Design: `docs/design.md`. User-facing docs: 
 - Anything that changes on-disk sync behaviour needs an e2e case.
 - Hooks must never print to stdout or exit non-zero (SessionStart stdout enters Claude's context).
 - Never sync `.credentials.json` / `settings.local.json`; keep them in `DefaultExclude`.
-- Commits: end the message with the `Co-Authored-By:` attribution line (user decision 2026-12-14). Branch `main`, remote `github.com/umer-a-khaliq/ccstore` (public).
+- Commits: end the message with the `Co-Authored-By:` attribution line (user decision 2026-12-14). Branch `main`, remote `github.com/umer-a-khaliq/ccstore` (public, SHA-256 object format: clones need git >= 2.42).
